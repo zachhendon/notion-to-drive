@@ -5,6 +5,7 @@ import markdownify as md
 from typing import Literal
 import base64
 from weasyprint import HTML
+import argparse
 
 DIAGRAM_SELECTOR = 'svg[id^="mermaid"], svg.mermaid'
 
@@ -112,7 +113,7 @@ async def mermaid_to_image(soup, page):
         svgs[i].replace_with(new_img)
 
 
-async def html_to_clean_pdf(soup, main_content, output_filename, page):
+async def get_page_html(soup, main_content, page):
     # Process lists
     process_lists(soup, "bulleted")
     process_lists(soup, "numbered")
@@ -120,7 +121,20 @@ async def html_to_clean_pdf(soup, main_content, output_filename, page):
     # Process diagrams
     await mermaid_to_image(soup, page)
 
-    # Create a clean HTML skeleton
+    # Create clean HTML for a single page with breadcrumbs
+    page_html = f"""
+        <p>Page: {' > '.join(breadcrumbs)}</p>
+        {main_content.decode_contents()}
+    """
+    return page_html
+
+
+def save_html_to_pdf(html_pages, output_filename):
+    """Combine all page HTMLs and save to a single PDF"""
+    # Join all pages with a couple newlines
+    combined_content = "\n\n".join(html_pages)
+
+    # Wrap in the full HTML template
     clean_html = f"""
     <!DOCTYPE html>
     <html>
@@ -128,7 +142,6 @@ async def html_to_clean_pdf(soup, main_content, output_filename, page):
         <meta charset="utf-8">
         <title>Notion Export</title>
         <style>
-            /* 4. STYLING: Define how your PDF looks */
             @page {{
                 size: A4;
                 margin: 2cm;
@@ -167,16 +180,12 @@ async def html_to_clean_pdf(soup, main_content, output_filename, page):
         </style>
     </head>
     <body>
-        <p>Page: {' > '.join(breadcrumbs)}</p>
-        {main_content.decode_contents()}
+        {combined_content}
     </body>
     </html>
     """
 
     # Generate the PDF
-    # TODO: remove HTML file, for testing only
-    with open("clean_html.html", "w") as f:
-        f.write(clean_html)
     HTML(string=clean_html, base_url="https://www.notion.so").write_pdf(output_filename)
     print(f"Saved to {output_filename}")
 
@@ -219,8 +228,7 @@ async def wait(page):
             last_height = new_height
 
 
-# TODO: combine multiple pages into a single PDF
-async def scrape_url(page: Page, url: str, max_depth: int = float("inf")):
+async def scrape_url(page: Page, url: str, max_depth: int, html_pages: list):
     """
     Visits a URL, extracts content from the page and all nested child pages
     """
@@ -246,25 +254,59 @@ async def scrape_url(page: Page, url: str, max_depth: int = float("inf")):
         main_content = soup.find("main") or soup.body
 
     breadcrumbs.append(await page.title())
-    await html_to_clean_pdf(soup, main_content, "output.pdf", page)
+    # Convert page to clean HTML and add to array
+    page_html = await get_page_html(soup, main_content, page)
+    html_pages.append(page_html)
 
     # Scrape all child pages
-    # TODO: add child page functionality - concatenate PDFs
-    # links = main_content.find_all("a", href=True)
-    # links = [link["href"].split("?")[0] for link in links]
-    # child_urls = [f"https://www.notion.so{link}" for link in links if link[0] == "/"]
-    # for child_url in child_urls:
-    #     await scrape_url(page, child_url, max_depth)
+    links = main_content.find_all("a", href=True)
+    links = [link["href"].split("?")[0] for link in links]
+    child_urls = [f"https://www.notion.so{link}" for link in links if link[0] == "/"]
+    for child_url in child_urls:
+        await scrape_url(page, child_url, max_depth, html_pages)
     breadcrumbs.pop()
 
 
+def validate_pdf_filename(filename):
+    """Validate that the output filename ends with .pdf"""
+    if not filename.endswith(".pdf"):
+        raise argparse.ArgumentTypeError(
+            f"Output file must have .pdf extension, got: {filename}"
+        )
+    return filename
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-u", "--url", type=str, required=True)
+    parser.add_argument(
+        "-d", "--max-depth", type=int, required=False, default=float("inf")
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=validate_pdf_filename,
+        required=False,
+        default="output.pdf",
+    )
+    return parser.parse_args()
+
+
 async def main():
+    args = parse_args()
+
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False)
         page = await browser.new_page()
         page.set_default_timeout(30000)
 
-        await scrape_url(page, "", max_depth=2)
+        # Collect all page HTMLs in an array
+        html_pages = []
+        await scrape_url(page, args.url, args.max_depth, html_pages)
+
+        # After scraping all pages, combine and save to PDF
+        if html_pages:
+            save_html_to_pdf(html_pages, args.output)
 
         await browser.close()
 
